@@ -4598,6 +4598,12 @@ Ignore function keys from
 and use the
 .Nm
 internal set only.
+.It kittykeys
+Forward Kitty keyboard events to the active pane when requested.
+Enable only for terminals that support the Kitty keyboard protocol, for example:
+.Bd -literal -offset indent
+set -as terminal-features ',xterm-kitty:kittykeys'
+.Ed
 .It margins
 Supports DECSLRM margins.
 .It mouse

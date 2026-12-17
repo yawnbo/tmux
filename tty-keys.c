@@ -742,6 +742,117 @@ tty_keys_winsz(struct tty *tty, const char *buf, size_t len, size_t *size)
 }
 
 
+/*
+ * Decode just enough of a Kitty event for tmux bindings. Keep the wire
+ * representation for the pane, including alternate keys and text fields.
+ */
+static int
+tty_keys_kitty(struct tty *tty, const char *buf, size_t len, size_t *size,
+    key_code *key, int *type, u_char *id)
+{
+	char		 tmp[128], *p, *field, *alt, *mods, *event, *shift;
+	const char	*err;
+	size_t		 end;
+	u_int		 code, mod = 0;
+	int		 kind = 1, query;
+
+	if (~tty->term->flags & TERM_KITTYKEYS || len < 3 ||
+	    buf[0] != '\033' || buf[1] != '[')
+		return (-1);
+	query = (buf[2] == '?');
+	if (!query && tty->kitty_flags == 0)
+		return (-1);
+	for (end = 2 + query; end < len && end < sizeof tmp; end++) {
+		if (!isdigit((u_char)buf[end]) && buf[end] != ':' &&
+		    buf[end] != ';')
+			break;
+	}
+	if (end == sizeof tmp)
+		return (-1);
+	if (end == len)
+		return (1);
+	if (query) {
+		if (buf[end] != 'u' || end < 4 || end > 5 ||
+		    !isdigit((u_char)buf[3]) || !isdigit((u_char)buf[end - 1]))
+			return (-1);
+		*size = end + 1;
+		memcpy(tmp, buf, *size);
+		tmp[*size] = '\0';
+		input_request_reply(tty->client, INPUT_REQUEST_KITTY, tmp);
+		*key = KEYC_UNKNOWN;
+		return (0);
+	}
+	if (buf[end] == '\0' || strchr("u~ABCDEFHPQRS", buf[end]) == NULL)
+		return (-1);
+	memcpy(tmp, buf + 2, end - 2);
+	tmp[end - 2] = '\0';
+	p = tmp;
+	alt = strsep(&p, ";");
+	field = strsep(&alt, ":");
+	shift = strsep(&alt, ":");
+	if (*field == '\0' && buf[end] != 'u')
+		code = 1;
+	else {
+		code = strtonum(field, 1, 0x10ffff, &err);
+		if (err != NULL)
+			return (-1);
+	}
+	if ((mods = strsep(&p, ";")) != NULL) {
+		event = mods;
+		field = strsep(&event, ":");
+		if (*field != '\0') {
+			mod = strtonum(field, 1, 256, &err) - 1;
+			if (err != NULL)
+				return (-1);
+		}
+		if (event != NULL) {
+			kind = strtonum(event, 1, 3, &err);
+			if (err != NULL)
+				return (-1);
+		}
+	}
+	/* Leave bracketed paste markers to the normal key parser. */
+	if (buf[end] == '~' && (code == 200 || code == 201))
+		return (-1);
+	/* Match binding releases even if a modifier was released first. */
+	if (buf[end] == 'u' && code <= 127)
+		*id = code;
+	else if (strchr("ABCDHF", buf[end]) != NULL)
+		*id = 128 + buf[end];
+	*size = end + 1;
+	*type = kind;
+	*key = KEYC_NONE;
+	if (kind != 1 || (mod & 56))
+		return (0);
+	switch (buf[end]) {
+	case 'u':
+		if (code > 127)
+			return (0);
+		if ((mod & 1) && shift != NULL && *shift != '\0') {
+			code = strtonum(shift, 1, 127, &err);
+			if (err != NULL)
+				return (0);
+			mod &= ~1;
+		}
+		*key = (code == 127 ? KEYC_BSPACE : code);
+		break;
+	case 'A': *key = KEYC_UP; break;
+	case 'B': *key = KEYC_DOWN; break;
+	case 'C': *key = KEYC_RIGHT; break;
+	case 'D': *key = KEYC_LEFT; break;
+	case 'H': *key = KEYC_HOME; break;
+	case 'F': *key = KEYC_END; break;
+	default: return (0);
+	}
+	if (mod & 1)
+		*key |= KEYC_SHIFT;
+	if (mod & 2)
+		*key |= KEYC_META;
+	if (mod & 4)
+		*key |= KEYC_CTRL;
+	return (0);
+}
+
 /* Process at least one key in the buffer. Return 0 if no keys present. */
 int
 tty_keys_next(struct tty *tty)
@@ -751,7 +862,9 @@ tty_keys_next(struct tty *tty)
 	const char		*buf;
 	size_t			 len, size;
 	cc_t			 bspace;
-	int			 delay, expired = 0, n;
+	int			 delay, expired = 0, n, kitty = 0;
+	u_char			 kitty_key = 0;
+	struct window_pane	*wp;
 	key_code		 key, onlykey;
 	struct mouse_event	 m = { 0 };
 	struct key_event	*event;
@@ -842,6 +955,13 @@ tty_keys_next(struct tty *tty)
 		key = KEYC_MOUSE;
 		goto discard_key;
 	case 1:		/* partial */
+		goto partial_key;
+	}
+
+	switch (tty_keys_kitty(tty, buf, len, &size, &key, &kitty, &kitty_key)) {
+	case 0:
+		goto complete_key;
+	case 1:
 		goto partial_key;
 	}
 
@@ -1018,6 +1138,11 @@ complete_key:
 	if (key != KEYC_UNKNOWN) {
 		event = xcalloc(1, sizeof *event);
 		event->key = key;
+		if (kitty != 0 && (wp = server_client_get_pane(c)) != NULL) {
+			event->kitty_event = kitty;
+			event->kitty_key = kitty_key;
+			event->kitty_pane = wp->id;
+		}
 		memcpy(&event->m, &m, sizeof event->m);
 
 		event->buf = xmalloc(size);

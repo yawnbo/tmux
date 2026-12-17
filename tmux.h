@@ -1002,6 +1002,13 @@ struct progress_bar {
 	int			progress;
 };
 
+/* Kitty keyboard protocol state for one screen. */
+struct kitty_keyboard {
+	u_char				 flags;
+	u_char				 depth;
+	u_char				 stack[16];
+};
+
 /* Virtual screen. */
 struct screen_sel;
 struct screen_titles;
@@ -1026,6 +1033,8 @@ struct screen {
 
 	int				 mode;
 	int				 default_mode;
+	struct kitty_keyboard		 kitty;
+	struct kitty_keyboard		 saved_kitty;
 
 	u_int				 saved_cx;
 	u_int				 saved_cy;
@@ -1188,6 +1197,7 @@ struct window_mode_entry {
 enum input_request_type {
 	INPUT_REQUEST_PALETTE,
 	INPUT_REQUEST_CLIPBOARD,
+	INPUT_REQUEST_KITTY,
 	INPUT_REQUEST_QUEUE
 };
 
@@ -1615,6 +1625,9 @@ struct mouse_event {
 /* Key event. */
 struct key_event {
 	key_code		 key;
+	int			 kitty_event;
+	u_char			 kitty_key;
+	u_int			 kitty_pane;
 	struct mouse_event	 m;
 
 	char			*buf;
@@ -1638,6 +1651,7 @@ struct tty_term {
 #define TERM_RGBCOLOURS 0x10
 #define TERM_VT100LIKE 0x20
 #define TERM_SIXEL 0x40
+#define TERM_KITTYKEYS 0x80
 	int		 flags;
 
 	LIST_ENTRY(tty_term) entry;
@@ -1671,6 +1685,7 @@ struct tty {
 	u_int		 osy;
 
 	int		 mode;
+	u_int		 kitty_flags;
 	int              fg;
 	int              bg;
 
@@ -2158,6 +2173,7 @@ struct client {
 
 	struct key_table	*keytable;
 	key_code		 last_key;
+	bitstr_t		 kitty_consumed[bitstr_size(256)];
 	time_t			 paste_time;
 
 	uint64_t		 redraw_panes;
@@ -2706,6 +2722,7 @@ void	tty_set_progress_bar(struct tty *, struct progress_bar *);
 void	tty_default_attributes(struct tty *, const struct grid_cell *,
 	    struct colour_palette *, u_int, struct hyperlinks *);
 void	tty_update_mode(struct tty *, int, struct screen *);
+void	tty_update_kitty(struct tty *, u_int);
 const struct grid_cell *tty_check_codeset(struct tty *,
 	    const struct grid_cell *);
 struct visible_ranges *tty_check_overlay_range(struct tty *, u_int, u_int,

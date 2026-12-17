@@ -279,6 +279,10 @@ enum input_csi_type {
 	INPUT_CSI_HPA,
 	INPUT_CSI_ICH,
 	INPUT_CSI_IL,
+	INPUT_CSI_KITTY_POP,
+	INPUT_CSI_KITTY_PUSH,
+	INPUT_CSI_KITTY_QUERY,
+	INPUT_CSI_KITTY_SET,
 	INPUT_CSI_MODOFF,
 	INPUT_CSI_MODSET,
 	INPUT_CSI_QUERY,
@@ -344,7 +348,11 @@ static const struct input_table_entry input_csi_table[] = {
 	{ 'r', "",  INPUT_CSI_DECSTBM },
 	{ 's', "",  INPUT_CSI_SCP },
 	{ 't', "",  INPUT_CSI_WINOPS },
-	{ 'u', "",  INPUT_CSI_RCP }
+	{ 'u', "",  INPUT_CSI_RCP },
+	{ 'u', "<", INPUT_CSI_KITTY_POP },
+	{ 'u', "=", INPUT_CSI_KITTY_SET },
+	{ 'u', ">", INPUT_CSI_KITTY_PUSH },
+	{ 'u', "?", INPUT_CSI_KITTY_QUERY }
 };
 
 /* Input transition. */
@@ -1498,6 +1506,43 @@ input_csi_dispatch(struct input_ctx *ictx)
 		m = input_get(ictx, 1, 1, 1);
 		if (n != -1 && m != -1)
 			screen_write_cursormove(sctx, m - 1, n - 1, 1);
+		break;
+	case INPUT_CSI_KITTY_PUSH:
+	case INPUT_CSI_KITTY_SET:
+		n = input_get(ictx, 0, 0, 0);
+		m = input_get(ictx, 1, 1, 1);
+		if (n == -1 || m < 1 || m > 3)
+			break;
+		if (entry->type == INPUT_CSI_KITTY_PUSH) {
+			if (s->kitty.depth == nitems(s->kitty.stack)) {
+				memmove(s->kitty.stack, s->kitty.stack + 1,
+				    sizeof s->kitty.stack - 1);
+				s->kitty.depth--;
+			}
+			s->kitty.stack[s->kitty.depth++] = s->kitty.flags;
+			m = 1;
+		}
+		if (m == 1)
+			s->kitty.flags = n & 31;
+		else if (m == 2)
+			s->kitty.flags |= n & 31;
+		else
+			s->kitty.flags &= ~n;
+		break;
+	case INPUT_CSI_KITTY_POP:
+		n = input_get(ictx, 0, 1, 1);
+		if (n == -1)
+			break;
+		if (n > s->kitty.depth)
+			s->kitty.depth = s->kitty.flags = 0;
+		else {
+			s->kitty.depth -= n;
+			s->kitty.flags = s->kitty.stack[s->kitty.depth];
+		}
+		break;
+	case INPUT_CSI_KITTY_QUERY:
+		/* Ask the physical terminal, preserving ordering with DA. */
+		input_add_request(ictx, INPUT_REQUEST_KITTY, s->kitty.flags);
 		break;
 	case INPUT_CSI_MODSET:
 		n = input_get(ictx, 0, 0, 0);
@@ -3454,6 +3499,13 @@ input_add_request(struct input_ctx *ictx, enum input_request_type type, int idx)
 			continue;
 		if (~loop->tty.flags & TTY_STARTED)
 			continue;
+		if (type == INPUT_REQUEST_KITTY &&
+		    (loop->tty.flags & TTY_BLOCK ||
+		    ~loop->tty.term->flags & TERM_KITTYKEYS ||
+		    server_client_get_pane(loop) != wp || wp->screen != &wp->base ||
+		    loop->prompt_string != NULL || loop->overlay_draw != NULL ||
+		    loop->flags & CLIENT_READONLY))
+			continue;
 		if (c == NULL)
 			c = loop;
 		else if (timercmp(&loop->activity_time, &c->activity_time, >))
@@ -3469,6 +3521,10 @@ input_add_request(struct input_ctx *ictx, enum input_request_type type, int idx)
 	TAILQ_INSERT_TAIL(&c->input_requests, ir, centry);
 
 	switch (type) {
+	case INPUT_REQUEST_KITTY:
+		tty_update_kitty(&c->tty, idx);
+		tty_puts(&c->tty, "\033[?u");
+		break;
 	case INPUT_REQUEST_PALETTE:
 		xsnprintf(s, sizeof s, "\033]4;%d;?\033\\", idx);
 		tty_puts(&c->tty, s);
@@ -3538,7 +3594,8 @@ input_request_reply(struct client *c, enum input_request_type type, void *data)
 			found = ir;
 			break;
 		}
-		if (type == INPUT_REQUEST_CLIPBOARD) {
+		if (type == INPUT_REQUEST_CLIPBOARD ||
+		    type == INPUT_REQUEST_KITTY) {
 			found = ir;
 			break;
 		}
@@ -3556,6 +3613,8 @@ input_request_reply(struct client *c, enum input_request_type type, void *data)
 				input_request_palette_reply(ir, data);
 			else if (ir->type == INPUT_REQUEST_CLIPBOARD)
 				input_request_clipboard_reply(ir, data);
+			else if (ir->type == INPUT_REQUEST_KITTY)
+				input_send_reply(ir->ictx, data);
 			complete = 1;
 		}
 		input_free_request(ir);

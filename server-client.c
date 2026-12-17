@@ -1227,6 +1227,26 @@ server_client_key_callback(struct cmdq_item *item, void *data)
 		cmd_find_from_client(&fs, c, 0);
 	wp = fs.wp;
 
+	if (event->kitty_event != 0) {
+		if (wp == NULL || wp->id != event->kitty_pane ||
+		    wp->screen != &wp->base || wp->base.kitty.flags == 0 ||
+		    c->prompt_string != NULL || c->overlay_draw != NULL)
+			goto out;
+		/* Suppress the rest of a key claimed by a tmux binding. */
+		if (event->kitty_key != 0) {
+			if (event->kitty_event == 1)
+				bit_set(c->kitty_consumed, event->kitty_key);
+			else if (bit_test(c->kitty_consumed, event->kitty_key)) {
+				if (event->kitty_event == 3)
+					bit_clear(c->kitty_consumed, event->kitty_key);
+				goto out;
+			}
+		}
+		/* Repeats and releases must not trigger tmux commands. */
+		if (event->kitty_event != 1 || key == KEYC_NONE)
+			goto forward_key;
+	}
+
 	/* Forward mouse keys if disabled. */
 	if (KEYC_IS_MOUSE(key) && !options_get_number(s->options, "mouse"))
 		goto forward_key;
@@ -1236,7 +1256,7 @@ server_client_key_callback(struct cmdq_item *item, void *data)
 		goto paste_key;
 
 	/* Treat everything as a regular key when pasting is detected. */
-	if (!KEYC_IS_MOUSE(key) &&
+	if (event->kitty_event == 0 && !KEYC_IS_MOUSE(key) &&
 	    key != KEYC_FOCUS_IN &&
 	    key != KEYC_FOCUS_OUT &&
 	    (~key & KEYC_SENT) &&
@@ -1418,7 +1438,12 @@ forward_key:
 	}
 	if (c->flags & CLIENT_READONLY)
 		goto out;
-	if (wp != NULL)
+	if (event->kitty_event != 0) {
+		if (event->kitty_key != 0)
+			bit_clear(c->kitty_consumed, event->kitty_key);
+		if (wp->fd != -1 && (~wp->flags & PANE_INPUTOFF))
+			bufferevent_write(wp->event, event->buf, event->len);
+	} else if (wp != NULL)
 		window_pane_key(wp, c, s, wl, key, m);
 	goto out;
 
@@ -1447,6 +1472,10 @@ server_client_handle_key(struct client *c, struct key_event *event)
 
 	/* Check the client is good to accept input. */
 	if (s == NULL || (c->flags & CLIENT_UNATTACHEDFLAGS))
+		return (0);
+
+	if (event->kitty_event != 0 &&
+	    (c->overlay_key != NULL || c->prompt_string != NULL))
 		return (0);
 
 	/*
@@ -1856,6 +1885,10 @@ server_client_reset_state(struct client *c)
 	/* Clear bracketed paste mode if at the prompt. */
 	if (c->overlay_draw == NULL && c->prompt_string != NULL)
 		mode &= ~MODE_BRACKETPASTE;
+
+	/* Only the foreground application owns the terminal keyboard mode. */
+	tty_update_kitty(tty, wp != NULL && s == &wp->base &&
+	    !(c->flags & CLIENT_READONLY) ? s->kitty.flags : 0);
 
 	/* Set the terminal mode and reset attributes. */
 	tty_update_mode(tty, mode, s);

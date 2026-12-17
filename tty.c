@@ -486,6 +486,10 @@ tty_stop_tty(struct tty *tty)
 	if (tty->term->flags & TERM_VT100LIKE)
 		tty_raw(tty, "\033[?7727l");
 	tty_raw(tty, tty_term_string(tty->term, TTYC_DSFCS));
+	if (tty->kitty_flags != 0) {
+		tty_raw(tty, "\033[<u");
+		tty->kitty_flags = 0;
+	}
 	tty_raw(tty, tty_term_string(tty->term, TTYC_DSEKS));
 
 	if (tty_use_margin(tty))
@@ -854,6 +858,23 @@ tty_update_cursor(struct tty *tty, int mode, struct screen *s)
 	tty->cstyle = cstyle;
 	return (cmode);
  }
+
+/* Keep a single entry on the terminal stack for the foreground pane. */
+void
+tty_update_kitty(struct tty *tty, u_int flags)
+{
+	char	buf[32];
+
+	if (~tty->term->flags & TERM_KITTYKEYS || tty->kitty_flags == flags)
+		return;
+	if (tty->kitty_flags != 0)
+		tty_puts(tty, "\033[<u");
+	if (flags != 0) {
+		xsnprintf(buf, sizeof buf, "\033[>%uu", flags);
+		tty_puts(tty, buf);
+	}
+	tty->kitty_flags = flags;
+}
 
 void
 tty_update_mode(struct tty *tty, int mode, struct screen *s)
